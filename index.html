@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>King of the Hill Multiplayer</title>
+<style>
+body {margin:0; overflow:hidden; background:#111; font-family:sans-serif;}
+#roundMsg {position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:40px;color:yellow;z-index:20;text-align:center;}
+#scoreBoard {position:absolute;top:10px;right:10px;color:white;font-size:20px;background:rgba(0,0,0,0.5);padding:5px;border-radius:5px;}
+#ownerPanel {display:block;position:absolute;top:10px;left:10px;background:rgba(0,0,0,0.6);padding:5px;border-radius:5px;width:150px;font-size:14px;}
+#customize {position:absolute;top:10px;left:180px;color:white;}
+.nameTag {position:absolute;color:white;font-size:14px;text-align:center;pointer-events:none;}
+button {margin-top:3px;width:100%;}
+</style>
+</head>
+<body>
+
+<div id="roundMsg"></div>
+<div id="scoreBoard">Score: 0</div>
+
+<div id="customize">
+Name: <input id="nameInput" placeholder="Player"><br>
+Color: <input id="colorInput" type="color" value="#ff0000"><br>
+<button id="joinBtn">Join Game</button>
+</div>
+
+<div id="ownerPanel">
+Owner Panel<br>
+Password: <input type="password" id="ownerPass" style="width:100%;"><br>
+<button id="unlockBtn">Unlock</button><br>
+<div id="ownerControls" style="display:none; margin-top:5px;">
+<button id="kickGunBtn">Kick Gun</button>
+<button id="crashGunBtn">Crash Gun</button>
+</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+let socket = io();
+
+// --- THREE.js setup ---
+let scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+let camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight,0.1,1000);
+let renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+window.addEventListener("resize",()=>{camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();renderer.setSize(window.innerWidth, window.innerHeight);});
+
+let light = new THREE.DirectionalLight(0xffffff,1);
+light.position.set(10,20,10);
+scene.add(light);
+scene.add(new THREE.AmbientLight(0xffffff,0.6));
+
+let ground = new THREE.Mesh(new THREE.PlaneGeometry(50,50), new THREE.MeshStandardMaterial({color:0x228B22}));
+ground.rotation.x=-Math.PI/2;
+scene.add(ground);
+
+let player, playerData;
+let keys={}, canMove=false, velocityY=0, canJump=false;
+let allPlayers = {}, nameTags = {}, platformsMeshes=[], goalMesh;
+let selectedAction=null;
+let lastSendTime=0;
+
+// --- Join Game ---
+document.getElementById("joinBtn").onclick = ()=>{
+    const name=document.getElementById("nameInput").value.trim()||"Player";
+    const colorHex=document.getElementById("colorInput").value||"#ff0000";
+    const color=parseInt(colorHex.replace("#","0x"));
+    playerData={name,color};
+    player = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), new THREE.MeshStandardMaterial({color}));
+    player.position.set(0,1,0);
+    scene.add(player);
+    canMove=true;
+    document.getElementById("customize").style.display="none";
+    socket.emit("joinGame",{name,color});
+};
+
+// --- Owner unlock ---
+document.getElementById("unlockBtn").onclick = ()=>{
+    if(document.getElementById("ownerPass").value==="Blueapple330"){
+        document.getElementById("ownerControls").style.display="block";
+        alert("Owner unlocked!");
+    } else alert("Wrong password!");
+};
+document.getElementById("kickGunBtn").onclick=()=>{selectedAction="kick";}
+document.getElementById("crashGunBtn").onclick=()=>{selectedAction="crash";}
+
+// --- Movement ---
+document.addEventListener("keydown", e=>keys[e.key.toLowerCase()]=true);
+document.addEventListener("keyup", e=>keys[e.key.toLowerCase()]=false);
+
+function movePlayer(){
+    if(!player || !canMove) return;
+    let dir = new THREE.Vector3();
+    if(keys["w"]) dir.z -= 0.2;
+    if(keys["s"]) dir.z += 0.2;
+    if(keys["a"]) dir.x -= 0.2;
+    if(keys["d"]) dir.x += 0.2;
+    player.position.add(dir);
+
+    if(keys[" "] && canJump){velocityY=0.35; canJump=false;}
+    velocityY -= 0.02;
+    player.position.y += velocityY;
+
+    // Platform collision
+    for(let plat of platformsMeshes){
+        let dx=Math.abs(player.position.x-plat.position.x);
+        let dz=Math.abs(player.position.z-plat.position.z);
+        let dy=player.position.y-1-(plat.position.y+0.25);
+        if(dx<2.5 && dz<2.5 && dy<=0.1 && velocityY<=0){
+            player.position.y = plat.position.y +1.25;
+            velocityY=0;
+            canJump=true;
+        }
+    }
+
+    if(goalMesh){
+    let dx = Math.abs(player.position.x - goalMesh.position.x);
+    let dz = Math.abs(player.position.z - goalMesh.position.z);
+    let dy = Math.abs(player.position.y - goalMesh.position.y);
+
+    if(dx < 1.5 && dz < 1.5 && dy < 2){
+        socket.emit("scorePoint");
+    }
+}
+
+    if(player.position.y<=1){player.position.y=1;velocityY=0;canJump=true;}
+
+    // Throttle position send
+    let now = performance.now();
+    if(now - lastSendTime>100){
+        socket.emit("move",{x:player.position.x,y:player.position.y,z:player.position.z});
+        lastSendTime=now;
+    }
+}
+
+// --- Camera ---
+function updateCamera(){
+    if(!player) return;
+    let offset=new THREE.Vector3(0,7,12);
+    camera.position.copy(player.position).add(offset);
+    camera.lookAt(player.position.clone().add(new THREE.Vector3(0,1,0)));
+}
+
+// --- Name Tags ---
+function addNameTag(id){
+    let tag = document.createElement("div");
+    tag.className="nameTag";
+    tag.innerText = allPlayers[id].name;
+    document.body.appendChild(tag);
+    nameTags[id] = tag;
+}
+
+function updateNameTags(){
+    for(let id in allPlayers){
+        let mesh = allPlayers[id].mesh;
+        let tag = nameTags[id];
+        if(tag){
+            let vector = mesh.position.clone(); vector.y+=2.5;
+            let proj = vector.project(camera);
+            tag.style.left = (proj.x*0.5+0.5)*window.innerWidth+"px";
+            tag.style.top = (-proj.y*0.5+0.5)*window.innerHeight+"px";
+        }
+    }
+}
+
+// --- Kick/Crash click ---
+renderer.domElement.addEventListener("click",e=>{
+    if(!selectedAction) return;
+    let mouse = new THREE.Vector2((e.clientX/window.innerWidth)*2-1, -(e.clientY/window.innerHeight)*2+1);
+    let raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(mouse,camera);
+    let objs = Object.values(allPlayers).map(p=>p.mesh).filter(m=>m!==player);
+    let intersects = raycaster.intersectObjects(objs);
+    if(intersects.length>0){
+        let targetMesh = intersects[0].object;
+        for(let id in allPlayers){
+            if(allPlayers[id].mesh===targetMesh){
+                if(selectedAction==="kick") socket.emit("kickPlayer",id);
+                if(selectedAction==="crash") socket.emit("crashPlayer",id);
+            }
+        }
+    }
+});
+
+// --- Animate ---
+function animate(){
+    requestAnimationFrame(animate);
+    movePlayer();
+    updateCamera();
+    renderer.render(scene,camera);
+    updateNameTags();
+}
+animate();
+
+// --- Socket listeners ---
+socket.on("gameState", data=>{
+    // Platforms
+    platformsMeshes.forEach(m=>scene.remove(m));
+    platformsMeshes=[];
+    data.platforms.forEach(p=>{
+        let m=new THREE.Mesh(new THREE.BoxGeometry(5,0.5,5), new THREE.MeshStandardMaterial({color:0x8B4513}));
+        m.position.set(p.x,p.y,p.z);
+        scene.add(m);
+        platformsMeshes.push(m);
+    });
+
+    // Goal
+    if(goalMesh) scene.remove(goalMesh);
+    goalMesh = new THREE.Mesh(new THREE.BoxGeometry(3,1,3), new THREE.MeshStandardMaterial({color:0xFFFF00}));
+    goalMesh.position.set(data.goal.x,data.goal.y,data.goal.z);
+    scene.add(goalMesh);
+
+    // Players
+    for(let id in allPlayers){
+        if(!data.players[id]){
+            scene.remove(allPlayers[id].mesh);
+            if(nameTags[id]) nameTags[id].remove();
+            delete allPlayers[id];
+        }
+    }
+    for(let id in data.players){
+        if(!allPlayers[id]){
+            let p = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), new THREE.MeshStandardMaterial({color:data.players[id].color}));
+            p.position.set(data.players[id].pos.x,data.players[id].pos.y,data.players[id].pos.z);
+            scene.add(p);
+            allPlayers[id]={mesh:p,name:data.players[id].name,color:data.players[id].color,frozen:data.players[id].frozen};
+            addNameTag(id);
+        } else {
+            allPlayers[id].mesh.position.set(data.players[id].pos.x,data.players[id].pos.y,data.players[id].pos.z);
+            allPlayers[id].frozen = data.players[id].frozen;
+        }
+    }
+    if(player) document.getElementById("scoreBoard").innerText=`Score: ${data.players[socket.id]?.score||0}`;
+});
+
+socket.on("roundMessage", msg=>{
+    document.getElementById("roundMsg").innerText = msg;
+
+    velocityY = 0;
+    canJump = true;
+
+    if(player){
+        player.position.set(0,1,0);
+    }
+});
+
+
+socket.on("kicked", ()=>{player.position.set(0,1,0);});
+socket.on("crashed", ()=>{canMove=false; setTimeout(()=>canMove=true,3000);});
+</script>
+</body>
+</html>
